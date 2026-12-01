@@ -6,11 +6,36 @@ const source=fs.readFileSync('app-20261025-v48.js','utf8');
 function section(start,end){const a=source.indexOf(start),b=source.indexOf(end,a);assert(a>=0&&b>a);return source.slice(a,b)}
 function context(extra={}){
   return vm.createContext({console,Date,Promise,Map,Set,Math,Number,Error,encodeURIComponent,setTimeout:fn=>setImmediate(fn),
-    localStorage:{setItem(){},getItem(){return null}},say(){},render(){},saveCache(){},
+    localStorage:{setItem(){},getItem(){return null}},say(){},render(){},saveCache(){},saveReplyDraft(){},
     status:{textContent:''},msgs:[],self:'',lastSyncAt:0,SYNC_COOLDOWN:65000,BUILD:'test',
     settings:{days:730,max:1000},syncInProgress:false,rateLimitedUntil:0,simple:x=>x,...extra});
 }
 const syncCode=section('async function sync(', '// Update only the list:');
+test('reply draft and target survive reopening after new incoming mail and process reload',()=>{
+  const saved=new Map();let field={value:'日本語の入力途中',dataset:{draftKey:'old',peer:'a@b.com'}};
+  const c=context({drafts:{},$:()=>field,localStorage:{setItem:(k,v)=>saved.set(k,v),getItem:k=>saved.get(k)||null}});
+  const code=section('function saveReplyDraft()', 'function showChat(');
+  vm.runInContext(code,c);c.saveReplyDraft();
+  const g={email:'a@b.com',items:[{id:'old',dir:'in'},{id:'new',dir:'in'}]};
+  c.drafts=JSON.parse(saved.get('mt-drafts'));field=null;
+  assert.equal(c.preferredReplyId(g,''),'old');assert.equal(c.drafts.old,'日本語の入力途中');
+  assert.equal(c.preferredReplyId(g,'new'),'new');
+  saved.delete('mt-reply-target:a@b.com');assert.equal(c.preferredReplyId(g,''),'old');
+});
+test('send completion clears only the submitted draft, preserving edits and another conversation',()=>{
+  let field={value:'送信中の追記',dataset:{draftKey:'old',peer:'a@b.com'}};
+  const c=context({drafts:{old:'送信した本文',other:'別の下書き'},$:()=>field});
+  vm.runInContext(section('function saveReplyDraft()', 'function showChat('),c);
+  c.clearSentReplyDraft('old','送信した本文');assert.equal(c.drafts.old,'送信中の追記');
+  field={value:'別の下書き',dataset:{draftKey:'other',peer:'b@c.com'}};
+  c.clearSentReplyDraft('old','送信中の追記');assert.equal(c.drafts.old,undefined);assert.equal(field.value,'別の下書き');
+  c.clearSentReplyDraft('other','別の下書き');assert.equal(field.value,'');assert.equal(c.drafts.other,undefined);
+});
+test('storage failure keeps reply in memory and does not interrupt editing',()=>{
+  const c=context({drafts:{},$:()=>({value:'保持する',dataset:{draftKey:'old',peer:'a@b.com'}}),localStorage:{setItem(){throw Error('quota')},getItem(){return null}}});
+  vm.runInContext(section('function saveReplyDraft()', 'function showChat('),c);
+  assert.doesNotThrow(()=>c.saveReplyDraft());assert.equal(c.drafts.old,'保持する');assert.match(c.status.textContent,/保存できません/);
+});
 test('automatic sync is quiet, retains editor, and shares the manual/empty-mailbox cooldown',async()=>{
   let calls=0,refreshes=0,toasts=0;
   const c=context({isAutoSyncVisible:()=>true,canAutoSync:()=>true,

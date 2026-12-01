@@ -714,7 +714,7 @@ function resumeAutoSync(){
   },800);
 }
 window.__mailTalkOnResume=()=>{nativeForeground=true;resumeAutoSync()};
-window.__mailTalkOnPause=()=>{nativeForeground=false;stopAutoSync()};
+window.__mailTalkOnPause=()=>{saveReplyDraft();nativeForeground=false;stopAutoSync()};
 document.addEventListener('visibilitychange',()=>{
   if(document.visibilityState==='visible')resumeAutoSync();else stopAutoSync();
 });
@@ -815,10 +815,35 @@ function autoGrowReplyTextarea(ta){
   ta.style.height=Math.min(ta.scrollHeight,viewport)+'px';
   ta.style.overflowY=ta.scrollHeight>viewport?'auto':'hidden';
 }
+function saveReplyDraft(){
+  const ta=$('#replyText');
+  if(!ta?.dataset?.draftKey)return;
+  drafts[ta.dataset.draftKey]=ta.value;
+  try{
+    localStorage.setItem('mt-drafts',JSON.stringify(drafts));
+    localStorage.setItem('mt-reply-target:'+ta.dataset.peer,ta.dataset.draftKey);
+  }catch(_){status.textContent='下書きを端末に保存できません。画面を閉じずに空き容量を確認してください。'}
+}
+function preferredReplyId(g,current){
+  if(current&&g.items.some(x=>x.id===current&&x.dir==='in'))return current;
+  const saved=localStorage.getItem('mt-reply-target:'+g.email);
+  if(saved&&drafts[saved]&&g.items.some(x=>x.id===saved&&x.dir==='in'))return saved;
+  // Recover pre-fix drafts too, before defaulting to the newest message.
+  return (g.items.filter(x=>x.dir==='in'&&drafts[x.id]).at(-1)||g.items.filter(x=>x.dir==='in').at(-1)||{}).id||'';
+}
+function clearSentReplyDraft(key,sentText){
+  saveReplyDraft();
+  if(drafts[key]!==sentText)return;
+  delete drafts[key];
+  const ta=$('#replyText');
+  if(ta?.dataset?.draftKey===key&&ta.value===sentText)ta.value='';
+  try{localStorage.setItem('mt-drafts',JSON.stringify(drafts))}catch(_){}
+}
 function showChat(email){
+  saveReplyDraft();
   active=email;tab='talks';app.classList.add('inmain');clearComposeFiles();
   const g=groups().find(x=>x.email===email);if(!g)return showEmpty();
-  if(!replyId||!g.items.some(x=>x.id===replyId&&x.dir==='in'))replyId=(g.items.filter(x=>x.dir==='in').at(-1)||{}).id||'';
+  replyId=preferredReplyId(g,replyId);
   const bubbles=g.items.map(x=>'<div class="wrap '+(x.dir==='out'?'out':'')+'"><div class="bubble"><div class="subj">'+esc(x.subject)+'</div>'+renderMailText(x.body,x.dir==='out')+renderAttachments(x)+'</div><div class="meta"><span>'+time(x.at)+'</span>'+(x.dir==='in'?'<button class="replypick" data-reply="'+x.id+'">このメールに返信</button>':'')+'</div></div>').join('');
   const target=g.items.find(x=>x.id===replyId);
   const replyRecipient=target?(addr(target.replyTo||target.from).email||g.email):g.email;
@@ -829,8 +854,9 @@ function showChat(email){
   main.innerHTML='<header class="chathead"><button class="back" data-back>‹</button><div class="avatar">'+esc((g.name||'?').slice(0,1))+'</div><div class="title"><strong>'+esc(g.name)+'</strong><small>'+esc(g.email)+'</small></div><select id="chatCategory" class="chat-category" aria-label="分類">'+catOptions+'</select></header><div class="msgs">'+bubbles+'</div><form class="composer" id="compose"><div class="target">'+(target?'返信先：'+esc(target.subject)+' → '+esc(replyRecipient):'新規メール → '+esc(g.email))+'</div>'+(!target?'<input id="newSubject" class="subject-input" maxlength="200" placeholder="件名（任意）" value="'+esc(newSubject)+'">':'')+'<div class="compose-tools"><button type="button" class="attach-pick" data-attach-pick>📎 添付</button><input id="attachInput" type="file" multiple hidden><div id="composeFiles" class="compose-files"></div></div><div class="compose"><textarea id="replyText" placeholder="'+(target?'返信本文（任意）':'本文（任意）')+'">'+esc(d)+'</textarea><button class="send" type="submit">➤</button></div></form>';
   const ta=$('#replyText');
   if(ta){
+    ta.dataset.draftKey=draftKey;ta.dataset.peer=g.email;
     const fit=()=>autoGrowReplyTextarea(ta);
-    ta.addEventListener('input',()=>{drafts[draftKey]=ta.value;localStorage.setItem('mt-drafts',JSON.stringify(drafts));fit()});
+    for(const event of ['input','compositionend','change','blur'])ta.addEventListener(event,()=>{saveReplyDraft();fit()});
     requestAnimationFrame(fit);
   }
   $('#newSubject')?.addEventListener('input',e=>localStorage.setItem('mt-subject:'+g.email,e.target.value));
@@ -923,6 +949,9 @@ function setComposeFiles(fileList){
 }
 async function sendReply(e){
   e.preventDefault();
+  saveReplyDraft();
+  const sentDraftKey=$('#replyText').dataset.draftKey;
+  const sentDraftText=$('#replyText').value;
   const g=groups().find(x=>x.email===active),t=g?.items.find(x=>x.id===replyId);
   const text=$('#replyText').value.trim();
   if(!g)return say('宛先を確認してください。');
@@ -967,7 +996,7 @@ async function sendReply(e){
     }
     const idx=msgs.findIndex(x=>x.id===sm.id);if(idx>=0)msgs[idx]=sm;else msgs.push(sm);
     msgs.sort((a,b)=>a.at-b.at);saveCache();
-    const draftKey=isReply?replyId:'new:'+g.email;delete drafts[draftKey];localStorage.setItem('mt-drafts',JSON.stringify(drafts));
+    clearSentReplyDraft(sentDraftKey,sentDraftText);
     if(!isReply)localStorage.removeItem('mt-subject:'+g.email);
     clearComposeFiles();
     const threaded=isReply&&sent.threadId===t.threadId;
@@ -1093,6 +1122,7 @@ $('#clearSearch').addEventListener('click',()=>{
   else{$('#searchInput').value='';query='';renderList()}
 });$('#syncBtn').addEventListener('click',()=>sync());
 window.__mailTalkHandleAndroidBack=()=>{
+  saveReplyDraft();
   if($('.attachment-viewer')){
     closeAttachmentViewer(false);
     try{history.replaceState({mt:tab==='compose'?'compose':active?'chat':tab==='settings'?'settings':'root'},'',location.href)}catch(_){}
@@ -1133,6 +1163,11 @@ window.addEventListener('resize',()=>{if(attachmentView?.pdf){clearTimeout(attac
 window.visualViewport?.addEventListener('resize',()=>autoGrowReplyTextarea($('#replyText')));
 window.addEventListener('beforeunload',()=>{attachmentCache.forEach(x=>{try{URL.revokeObjectURL(x.url)}catch(_){}});composePreviewUrls.forEach(url=>{try{URL.revokeObjectURL(url)}catch(_){}})});
 applyAppearance();
+document.addEventListener('click',saveReplyDraft,true);
+document.addEventListener('visibilitychange',saveReplyDraft);
+window.addEventListener('pagehide',saveReplyDraft);
+window.addEventListener('beforeunload',saveReplyDraft);
+window.addEventListener('popstate',saveReplyDraft,true);
 restoreCache();
 render();
 if(typeof window.MailTalkAndroid?.isForeground==='function')nativeForeground=window.MailTalkAndroid.isForeground();
