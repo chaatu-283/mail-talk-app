@@ -76,7 +76,9 @@ const CACHE_KEY='mt-mail-cache-v1', SYNC_COOLDOWN=65000;
 let lastSyncAt=Number(localStorage.getItem('mt-last-sync')||0);
 let syncInProgress=false, rateLimitedUntil=0, authPending=null;
 let settings={clientId:localStorage.getItem('mt-client')||'',days:Number(localStorage.getItem('mt-days')||30),max:Number(localStorage.getItem('mt-max')||80)};
-let drafts=JSON.parse(localStorage.getItem('mt-drafts')||'{}');
+function readDraftStore(key){try{const value=JSON.parse(localStorage.getItem(key)||'{}');return value&&typeof value==='object'&&!Array.isArray(value)?value:{}}catch(_){return {}}}
+let drafts=readDraftStore('mt-reply-drafts-v2');
+let sendInProgress=false;
 let favorites=new Set(JSON.parse(localStorage.getItem('mt-favorites')||'[]'));
 function saveFavorites(){localStorage.setItem('mt-favorites',JSON.stringify([...favorites]))}
 function toggleFavorite(email){
@@ -791,7 +793,7 @@ function renderFilters(){
   }).join('');
   box.innerHTML=base+cats;
 }
-function render(){renderFilters();renderList();if(tab==='settings')showSettings();else if(active)showChat(active);else if(tab==='talks')showEmpty()}
+function render(){renderFilters();renderList();if(tab==='settings')showSettings();else if(active){const ctx=$('#replyText')?.mailTalkContext;if(ctx?.peer===active.toLowerCase()&&ctx.account===self.toLowerCase())return;showChat(active)}else if(tab==='talks')showEmpty()}
 function showEmpty(){tab='talks';main.innerHTML='<section class="empty"><h2>Gmailを、相手ごとの会話に。</h2><p>同じ相手からのメールは、件名が変わっても1つのトークにまとめます。</p><button class="primary" data-sync>Gmailを読み込む</button></section>';app.classList.remove('inmain')}
 function renderMailText(text,compactMode=false){
   const raw=String(text||'').replace(/\r/g,'');
@@ -815,48 +817,95 @@ function autoGrowReplyTextarea(ta){
   ta.style.height=Math.min(ta.scrollHeight,viewport)+'px';
   ta.style.overflowY=ta.scrollHeight>viewport?'auto':'hidden';
 }
-function saveReplyDraft(){
-  const ta=$('#replyText');
-  if(!ta?.dataset?.draftKey)return;
-  drafts[ta.dataset.draftKey]=ta.value;
+function replyContext(g,target){
+  const account=self.toLowerCase(),peer=g.email.toLowerCase();
+  const to=(target?(addr(target.replyTo||target.from).email||peer):peer).toLowerCase();
+  const id=target?.id||'';
+  return Object.freeze({account,peer,to,id,key:JSON.stringify([account,peer,to,id]),reply:target?{...target}:null});
+}
+function replyDraft(ctx){
+  const d=drafts[ctx.key];
+  return d&&d.account===ctx.account&&d.peer===ctx.peer&&d.to===ctx.to&&d.id===ctx.id?d:null;
+}
+function persistReplyDrafts(){
+  try{localStorage.setItem('mt-reply-drafts-v2',JSON.stringify(drafts))}
+  catch(_){status.textContent='下書きを端末に保存できません。画面を閉じずに空き容量を確認してください。'}
+}
+function saveReplyDraft(field){
+  const ta=field?.mailTalkContext?field:$('#replyText');
+  const ctx=ta?.mailTalkContext;
+  if(!ctx||ctx.account!==self.toLowerCase())return;
+  // A delayed event from a removed editor must not overwrite the current editor's draft.
+  if(ta!==$('#replyText'))return;
+  if(!replyDraft(ctx)&&!ta.value)return;
+  drafts[ctx.key]={account:ctx.account,peer:ctx.peer,to:ctx.to,id:ctx.id,text:ta.value};
+  persistReplyDrafts();
   try{
-    localStorage.setItem('mt-drafts',JSON.stringify(drafts));
-    localStorage.setItem('mt-reply-target:'+ta.dataset.peer,ta.dataset.draftKey);
-  }catch(_){status.textContent='下書きを端末に保存できません。画面を閉じずに空き容量を確認してください。'}
+    localStorage.setItem('mt-reply-target-v2:'+JSON.stringify([ctx.account,ctx.peer]),ctx.id);
+  }catch(_){}
 }
 function preferredReplyId(g,current){
   if(current&&g.items.some(x=>x.id===current&&x.dir==='in'))return current;
-  const saved=localStorage.getItem('mt-reply-target:'+g.email);
-  if(saved&&drafts[saved]&&g.items.some(x=>x.id===saved&&x.dir==='in'))return saved;
-  // Recover pre-fix drafts too, before defaulting to the newest message.
-  return (g.items.filter(x=>x.dir==='in'&&drafts[x.id]).at(-1)||g.items.filter(x=>x.dir==='in').at(-1)||{}).id||'';
+  const saved=localStorage.getItem('mt-reply-target-v2:'+JSON.stringify([self.toLowerCase(),g.email.toLowerCase()]));
+  const target=g.items.find(x=>x.id===saved&&x.dir==='in');
+  if(target&&replyDraft(replyContext(g,target))?.text)return saved;
+  return (g.items.filter(x=>x.dir==='in'&&replyDraft(replyContext(g,x))?.text).at(-1)||g.items.filter(x=>x.dir==='in').at(-1)||{}).id||'';
 }
-function clearSentReplyDraft(key,sentText){
+function clearSentReplyDraft(ctx,sentText){
   saveReplyDraft();
-  if(drafts[key]!==sentText)return;
-  delete drafts[key];
+  if(replyDraft(ctx)?.text!==sentText)return;
+  // Keep an empty tombstone so an old legacy draft is not suggested again after sending.
+  drafts[ctx.key]={account:ctx.account,peer:ctx.peer,to:ctx.to,id:ctx.id,text:''};
   const ta=$('#replyText');
-  if(ta?.dataset?.draftKey===key&&ta.value===sentText)ta.value='';
-  try{localStorage.setItem('mt-drafts',JSON.stringify(drafts))}catch(_){}
+  if(ta?.mailTalkContext?.key===ctx.key&&ta.value===sentText)ta.value='';
+  persistReplyDrafts();
+}
+function offerLegacyReplyDraft(ta,g){
+  const ctx=ta.mailTalkContext;
+  if(replyDraft(ctx))return;
+  const old=readDraftStore('mt-drafts');
+  const candidates=g.items.filter(x=>x.dir==='in'&&typeof old[x.id]==='string'&&old[x.id]);
+  const legacy=candidates.find(x=>x.id===ctx.id)||candidates.at(-1);
+  const text=legacy?old[legacy.id]:old['new:'+g.email];
+  if(typeof text!=='string'||!text)return;
+  const button=document.createElement('button');button.type='button';button.className='secondary';
+  button.textContent='以前の下書きを確認';
+  button.addEventListener('click',()=>{
+    if(ta!==$('#replyText')||ta.value)return;
+    if(!confirm('以前の保存形式の下書きです。内容と宛先を確認してください。\n\n宛先: '+ctx.to+'\n\n'+text+'\n\nこの返信欄に戻しますか？'))return;
+    ta.value=text;saveReplyDraft(ta);autoGrowReplyTextarea(ta);button.remove();
+  });
+  $('#compose .target')?.appendChild(button);
+}
+function chatBubbles(g){
+  return g.items.map(x=>'<div class="wrap '+(x.dir==='out'?'out':'')+'"><div class="bubble"><div class="subj">'+esc(x.subject)+'</div>'+renderMailText(x.body,x.dir==='out')+renderAttachments(x)+'</div><div class="meta"><span>'+time(x.at)+'</span>'+(x.dir==='in'?'<button class="replypick" data-reply="'+x.id+'">このメールに返信</button>':'')+'</div></div>').join('');
+}
+function refreshSentReplyView(editor){
+  if($('#replyText')!==editor||active!==editor.mailTalkContext.peer)return;
+  const box=$('.msgs'),g=groups().find(x=>x.email===active);if(!box||!g)return;
+  const top=box.scrollTop,nearEnd=box.scrollHeight-top-box.clientHeight<80;
+  box.innerHTML=chatBubbles(g);box.scrollTop=nearEnd?box.scrollHeight:top;
+  setupAttachmentPreviews();
 }
 function showChat(email){
   saveReplyDraft();
   active=email;tab='talks';app.classList.add('inmain');clearComposeFiles();
   const g=groups().find(x=>x.email===email);if(!g)return showEmpty();
   replyId=preferredReplyId(g,replyId);
-  const bubbles=g.items.map(x=>'<div class="wrap '+(x.dir==='out'?'out':'')+'"><div class="bubble"><div class="subj">'+esc(x.subject)+'</div>'+renderMailText(x.body,x.dir==='out')+renderAttachments(x)+'</div><div class="meta"><span>'+time(x.at)+'</span>'+(x.dir==='in'?'<button class="replypick" data-reply="'+x.id+'">このメールに返信</button>':'')+'</div></div>').join('');
+  const bubbles=chatBubbles(g);
   const target=g.items.find(x=>x.id===replyId);
   const replyRecipient=target?(addr(target.replyTo||target.from).email||g.email):g.email;
-  const draftKey=target?replyId:'new:'+g.email;
-  const d=drafts[draftKey]||'';
+  const ctx=replyContext(g,target);
+  const d=replyDraft(ctx)?.text||'';
   const newSubject=localStorage.getItem('mt-subject:'+g.email)||'';
   const catOptions='<option value="">自動分類</option>'+categories.map(c=>'<option value="'+esc(c.id)+'">'+esc(c.name)+'</option>').join('');
   main.innerHTML='<header class="chathead"><button class="back" data-back>‹</button><div class="avatar">'+esc((g.name||'?').slice(0,1))+'</div><div class="title"><strong>'+esc(g.name)+'</strong><small>'+esc(g.email)+'</small></div><select id="chatCategory" class="chat-category" aria-label="分類">'+catOptions+'</select></header><div class="msgs">'+bubbles+'</div><form class="composer" id="compose"><div class="target">'+(target?'返信先：'+esc(target.subject)+' → '+esc(replyRecipient):'新規メール → '+esc(g.email))+'</div>'+(!target?'<input id="newSubject" class="subject-input" maxlength="200" placeholder="件名（任意）" value="'+esc(newSubject)+'">':'')+'<div class="compose-tools"><button type="button" class="attach-pick" data-attach-pick>📎 添付</button><input id="attachInput" type="file" multiple hidden><div id="composeFiles" class="compose-files"></div></div><div class="compose"><textarea id="replyText" placeholder="'+(target?'返信本文（任意）':'本文（任意）')+'">'+esc(d)+'</textarea><button class="send" type="submit">➤</button></div></form>';
   const ta=$('#replyText');
   if(ta){
-    ta.dataset.draftKey=draftKey;ta.dataset.peer=g.email;
+    ta.mailTalkContext=ctx;
     const fit=()=>autoGrowReplyTextarea(ta);
-    for(const event of ['input','compositionend','change','blur'])ta.addEventListener(event,()=>{saveReplyDraft();fit()});
+    for(const event of ['input','compositionend','change','blur'])ta.addEventListener(event,()=>{saveReplyDraft(ta);fit()});
+    offerLegacyReplyDraft(ta,g);
     requestAnimationFrame(fit);
   }
   $('#newSubject')?.addEventListener('input',e=>localStorage.setItem('mt-subject:'+g.email,e.target.value));
@@ -949,34 +998,47 @@ function setComposeFiles(fileList){
 }
 async function sendReply(e){
   e.preventDefault();
+  if(sendInProgress)return say('送信中です。完了までお待ちください。');
+  const editor=$('#replyText'),ctx=editor?.mailTalkContext;
+  if(!ctx||ctx.peer!==active.toLowerCase()||ctx.account!==self.toLowerCase())return say('宛先の画面を開き直してください。本文は送信していません。');
   saveReplyDraft();
-  const sentDraftKey=$('#replyText').dataset.draftKey;
-  const sentDraftText=$('#replyText').value;
-  const g=groups().find(x=>x.email===active),t=g?.items.find(x=>x.id===replyId);
-  const text=$('#replyText').value.trim();
-  if(!g)return say('宛先を確認してください。');
+  const sentDraftText=editor.value,t=ctx.reply;
+  const usedFiles=[...composeFiles];
+  const text=sentDraftText.trim();
   const isReply=!!t;
   const subj=isReply?(/^re:/i.test(t.subject)?t.subject:'Re: '+t.subject):($('#newSubject')?.value.trim()||'');
-  if(!text&&!composeFiles.length)return say('本文か添付ファイルのどちらかを入れてください。');
-  const toAddr=isReply?(addr(t.replyTo||t.from).email||g.email):g.email;
-  const fileNames=composeFiles.map(f=>f.name);
+  if(!text&&!usedFiles.length)return say('本文か添付ファイルのどちらかを入れてください。');
+  const toAddr=ctx.to;
+  const fileNames=usedFiles.map(f=>f.name);
   const confirmText='宛先: '+toAddr+'\n件名: '+(subj||'（なし）')+'\n本文: '+(text?'入力あり':'（なし）')+(fileNames.length?'\n添付: '+fileNames.join(', '):'')+'\n\nこの内容をGmailから送信しますか？';
   if(!confirm(confirmText))return;
+  sendInProgress=true;
+  let accepted=false;
   try{
     await getToken(READ+' '+SEND);
-    const mime=await buildMimeMessage({to:toAddr,subject:subj,text,reply:isReply?t:null,files:composeFiles});
+    const prof=await api('/profile');
+    if(prof.emailAddress.toLowerCase()!==ctx.account)throw Error('Googleアカウントが変わりました。元のアカウントで再接続してください。');
+    const mime=await buildMimeMessage({to:toAddr,subject:subj,text,reply:isReply?t:null,files:usedFiles});
     const payload={raw:enc(mime)};if(isReply)payload.threadId=t.threadId;
     const sent=await api('/messages/send',{method:'POST',scope:READ+' '+SEND,body:JSON.stringify(payload)});
+    accepted=true;
+    clearSentReplyDraft(ctx,sentDraftText);
+    // Only remove the submitted files in the exact editor that initiated this request.
+    if($('#replyText')===editor){
+      composeFiles=composeFiles.filter(f=>!usedFiles.includes(f));
+      usedFiles.forEach(revokeComposePreview);renderComposeFiles();
+      autoGrowReplyTextarea(editor);
+    }
     const full=await api('/messages/'+sent.id+'?format=full');
     const sm=simple(full);
     // Reuse the just-selected local files so sent photo thumbnails appear immediately,
     // without another Gmail attachment download.
     const used=new Set();
     for(const att of sm.attachments||[]){
-      const fi=composeFiles.findIndex((f,i)=>!used.has(i)&&f.name===att.name);
+      const fi=usedFiles.findIndex((f,i)=>!used.has(i)&&f.name===att.name);
       if(fi>=0){
         used.add(fi);
-        const f=composeFiles[fi];
+        const f=usedFiles[fi];
         const key=attachmentKey(sm.id,att.name);
         if(!attachmentCache.has(key)){
           attachmentCache.set(key,{
@@ -996,13 +1058,12 @@ async function sendReply(e){
     }
     const idx=msgs.findIndex(x=>x.id===sm.id);if(idx>=0)msgs[idx]=sm;else msgs.push(sm);
     msgs.sort((a,b)=>a.at-b.at);saveCache();
-    clearSentReplyDraft(sentDraftKey,sentDraftText);
-    if(!isReply)localStorage.removeItem('mt-subject:'+g.email);
-    clearComposeFiles();
     const threaded=isReply&&sent.threadId===t.threadId;
     say(threaded?'同じスレッドに返信しました':'送信しました');
-    showChat(active);renderList();
-  }catch(e2){say('送信できません: '+e2.message)}
+    refreshSyncedList();
+    refreshSentReplyView(editor);
+  }catch(e2){say(accepted?'送信済みです。送信後の表示更新に失敗しました。再送せず同期してください。':'送信できません: '+e2.message)}
+  finally{sendInProgress=false}
 }
 function showNewCompose(){
   tab='compose';active='';replyId='';app.classList.add('inmain');clearComposeFiles();
@@ -1016,10 +1077,17 @@ function showNewCompose(){
         '<div class="actions"><button type="submit" class="primary compose-send-main">送信</button></div>'+
       '</section>'+
     '</form>';
-  const draft=JSON.parse(localStorage.getItem('mt-new-draft')||'{}');
+  const draft=readDraftStore('mt-new-draft');
+  const form=$('#newComposeForm');
+  const fields=Object.fromEntries(['newTo','newSubjectDirect','newBodyDirect'].map(id=>[id,$('#'+id)]));
+  form.mailTalkSaveDraft=()=>{
+    if($('#newComposeForm')!==form)return;
+    for(const id of Object.keys(fields))draft[id]=fields[id].value;
+    try{localStorage.setItem('mt-new-draft',JSON.stringify(draft))}catch(_){status.textContent='下書きを端末に保存できません。空き容量を確認してください。'}
+  };
   for(const id of ['newTo','newSubjectDirect','newBodyDirect']){
-    const field=$('#'+id);field.value=draft[id]||'';
-    field.addEventListener('input',()=>{draft[id]=field.value;localStorage.setItem('mt-new-draft',JSON.stringify(draft))});
+    const field=fields[id];field.value=draft[id]||'';
+    for(const event of ['input','compositionend','change','blur'])field.addEventListener(event,form.mailTalkSaveDraft);
   }
   $('#attachInput')?.addEventListener('change',e=>{setComposeFiles(e.target.files);e.target.value=''});
   $('#newComposeForm')?.addEventListener('submit',sendNewMessage);
@@ -1037,6 +1105,9 @@ async function cacheSentComposeAttachments(sm,files){
 }
 async function sendNewMessage(e){
   e.preventDefault();
+  if(sendInProgress)return say('送信中です。完了までお待ちください。');
+  const form=$('#newComposeForm'),account=self.toLowerCase();
+  const submitted={newTo:$('#newTo')?.value||'',newSubjectDirect:$('#newSubjectDirect')?.value||'',newBodyDirect:$('#newBodyDirect')?.value||''};
   const rawTo=$('#newTo')?.value.trim()||'',toAddr=emails(rawTo)[0]||'';
   const subject=$('#newSubjectDirect')?.value.trim()||'',text=$('#newBodyDirect')?.value.trim()||'';
   if(!toAddr)return say('正しい宛先メールアドレスを入力してください。');
@@ -1044,18 +1115,37 @@ async function sendNewMessage(e){
   const names=composeFiles.map(f=>f.name);
   if(!confirm('宛先: '+toAddr+'\n件名: '+(subject||'（なし）')+'\n本文: '+(text?'入力あり':'（なし）')+(names.length?'\n添付: '+names.join(', '):'')+'\n\nこの内容を送信しますか？'))return;
   const usedFiles=[...composeFiles];
+  sendInProgress=true;
+  let accepted=false;
   try{
     await getToken(READ+' '+SEND);
+    const prof=await api('/profile');
+    if(account&&prof.emailAddress.toLowerCase()!==account)throw Error('Googleアカウントが変わりました。元のアカウントで再接続してください。');
     const mime=await buildMimeMessage({to:toAddr,subject,text,reply:null,files:usedFiles});
     const sent=await api('/messages/send',{method:'POST',scope:READ+' '+SEND,body:JSON.stringify({raw:enc(mime)})});
-    localStorage.removeItem('mt-new-draft');
+    accepted=true;
+    clearSentNewDraft(form,submitted,usedFiles);
     const full=await api('/messages/'+sent.id+'?format=full'),sm=simple(full);
     await cacheSentComposeAttachments(sm,usedFiles);
     const idx=msgs.findIndex(x=>x.id===sm.id);if(idx>=0)msgs[idx]=sm;else msgs.push(sm);
-    msgs.sort((a,b)=>a.at-b.at);saveCache();clearComposeFiles();
-    history.replaceState({mt:'chat'},'',location.href);
-    active=sm.peerEmail||toAddr;replyId='';showChat(active);renderFilters();renderList();say('送信しました');
-  }catch(err){say('送信できません: '+err.message)}
+    msgs.sort((a,b)=>a.at-b.at);saveCache();
+    refreshSyncedList();say('送信しました');
+  }catch(err){say(accepted?'送信済みです。送信後の表示更新に失敗しました。再送せず同期してください。':'送信できません: '+err.message)}
+  finally{sendInProgress=false}
+}
+function clearSentNewDraft(form,submitted,usedFiles){
+  const same=d=>Object.keys(submitted).every(k=>(d[k]||'')===submitted[k]);
+  const current=$('#newComposeForm')===form;
+  const values=current?Object.fromEntries(Object.keys(submitted).map(k=>[k,$('#'+k)?.value||''])):null;
+  if(same(readDraftStore('mt-new-draft'))&&(!current||same(values)))localStorage.removeItem('mt-new-draft');
+  if(!current)return;
+  if(same(values)){
+    for(const key of Object.keys(submitted))$('#'+key).value='';
+    // Reset the editor's draft object too; later input must not resurrect sent text.
+    form.mailTalkSaveDraft?.();
+  }
+  composeFiles=composeFiles.filter(f=>!usedFiles.includes(f));
+  usedFiles.forEach(revokeComposePreview);renderComposeFiles();
 }
 function showSettings(){
   tab='settings';active='';app.classList.add('inmain');$$('.nav button').forEach(b=>b.classList.toggle('active',b.dataset.tab==='settings'));
